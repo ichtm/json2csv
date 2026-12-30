@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JSON to CSV</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 1rem; }
+  .in { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 3fr); gap: 1rem; align-items: end; }
+  @media (max-width: 800px) { .in { grid-template-columns: minmax(0, 1fr); } #pattern { height: 24vh; } }
+  textarea { width: 100%; height: 38vh; box-sizing: border-box; font: 13px monospace; white-space: pre; }
+  #csv { height: 28vh; }
+  #status { min-height: 1.4em; margin: .5rem 0; white-space: pre-wrap; }
+  #status.err { color: #c00; }
+  code { background: #8882; padding: 0 .25em; }
+  td { padding: .15rem .8rem .15rem 0; vertical-align: top; }
+</style>
+</head>
+<body>
+<div class="in">
+  <div><label for="json"><b>JSON</b></label> <input type="file" id="file" accept=".json,.txt" aria-label="Load JSON file">
+    <textarea id="json" spellcheck="false">{
+  "company": "Acme",
+  "teams": {
+    "soc":  { "members": [ { "name": "Ann", "mail_work": "ann@acme.test", "tags": ["l1", "l2"] },
+                           { "name": "Bob", "mail_home": "bob@home.test", "tags": [] } ] },
+    "blue": { "members": [ { "name": "Cy; Jr.", "mail_work": "cy@acme.test" } ] }
+  }
+}</textarea></div>
+  <div><label for="pattern"><b>Pattern</b></label>
+    Detect: <button id="detectAll" title="Finds the most frequent record structure in the JSON">most common</button>
+    <button id="detectSel" title="Highlight fields or a record in the JSON first">from highlight</button>
+    <textarea id="pattern" spellcheck="false">{
+  "company": "Company",
+  "teams": {
+    "*": {
+      "$key": "Team",
+      "members": {
+        "name": "Name",
+        "mail_*": "Mail",
+        "tags": "Tags"
+      }
+    }
+  }
+}</textarea></div>
+</div>
+
+<div id="status" role="status"></div>
+<p>
+  <label>Delimiter <select id="sep"><option value=";">;</option><option value=",">,</option><option value="&#9;">Tab</option></select></label>
+  <label><input type="checkbox" id="header" checked> Header row</label>
+  <button id="copy">Copy</button> <button id="save">Download CSV</button>
+</p>
+<label for="csv"><b>CSV</b></label>
+<textarea id="csv" readonly></textarea>
+
+<details>
+<summary>Pattern syntax</summary>
+<p>The pattern mirrors the JSON tree. Keys select, string values name the CSV column. Matching is case-sensitive.</p>
+<p><b>Detect most common</b> finds the structure that occurs most often and adds the plain values of its parents.
+<b>Detect from highlight</b> uses only the fields you highlighted in the JSON and applies them to all similar places. Highlighting just a key takes everything below it. Ctrl+Z in the pattern field undoes a detection.</p>
+<table>
+<tr><td><code>*</code> <code>?</code></td><td>In a key: any characters / exactly one character, e.g. <code>"mail_*"</code></td></tr>
+<tr><td><code>"**"</code></td><td>Any depth (zero or more levels), e.g. <code>{"**": {"id": "ID"}}</code></td></tr>
+<tr><td><code>"[0]"</code> <code>"[*]"</code></td><td>Array position. Without it, an object pattern is applied to every array element</td></tr>
+<tr><td><code>"tags": "Tag"</code></td><td>Whole value in one cell; objects and arrays are written as JSON</td></tr>
+<tr><td><code>"tags": ["Tag"]</code></td><td>One row per array element</td></tr>
+<tr><td><code>"$key": "Col"</code></td><td>Writes the matched key name itself into a column</td></tr>
+<tr><td><code>"$value": "Col"</code></td><td>Writes the matched value, e.g. <code>{"prices": {"*": {"$key": "Currency", "$value": "Price"}}}</code></td></tr>
+<tr><td><code>"*": "x_*"</code></td><td><code>*</code> in a column name is replaced by the matched key: one column per key instead of one row per key</td></tr>
+<tr><td><code>\\</code></td><td>Escapes a special character in a key: <code>"a\\*b"</code>, <code>"\\$key"</code>, <code>"\\[0]"</code></td></tr>
+</table>
+<p>Rows: several matches of one pattern key give several rows. Different pattern keys are combined into the same row; parent values repeat. Two independent lists side by side give every combination.<br>
+If two pattern keys fill the same column, the first one in the pattern wins, and the status line reports it.</p>
+</details>
+
+<script>
+"use strict";
+/* ---------- core ---------- */
+const MAX_ROWS = 1000000;
+const isObj = v => v !== null && typeof v === "object" && !Array.isArray(v);
+const isIndex = k => /^\[.+\]$/.test(k);
+
+// Patterns that address an array itself instead of each of its elements
+function addressesArray(p) {
+  const keys = Object.keys(p);
+  return keys.some(isIndex) || (keys.length === 1 && keys[0] === "**");
+}
+
+const globs = new Map();
+function glob(pattern) {
+  if (!globs.has(pattern)) {
+    const src = pattern.replace(/\\([\s\S])|(\*+)|(\?)|([\s\S])/g, (_, esc, star, one, chr) =>
+      star ? "[\\s\\S]*" : one ? "[\\s\\S]" : (esc || chr).replace(/[\\^$.*+?()[\]{}|\/-]/g, "\\$&"));
+    globs.set(pattern, new RegExp("^" + src + "$"));
+  }
+  return globs.get(pattern);
+}
+
+function convert(data, pattern) {
+  const columns = new Map();            // column template -> real column names, in pattern order
+  const overwritten = new Set();
+
+  (function check(p, path) {
+    if (typeof p === "string" && p) {
+      if (!columns.has(p)) columns.set(p, new Set(p.includes("*") ? [] : [p]));
+    } else if (Array.isArray(p) && p.length === 1) {
+      check(p[0], path + "[]");
+    } else if (isObj(p) && Object.keys(p).length) {
+      for (const [k, v] of Object.entries(p)) {
+        if ((k === "$key" || k === "$value") && typeof v !== "string")
+          throw Error(`Pattern ${path}/${k}: must be a column name`);
+        check(v, path + "/" + k);
+      }
+    } else {
+      throw Error(`Pattern ${path || "/"}: expected a column name, an object, or an array with one entry`);
+    }
+  })(pattern, "");
+
+  function cell(template, key, value) {
+    const name = template.split("*").join(key);
+    columns.get(template).add(name);
+    const row = Object.create(null);
+    row[name] = value;
+    return row;
+  }
+
+  function join(a, b) {
+    if (!a) return b;
+    if (a.length * b.length > MAX_ROWS)
+      throw Error(`More than ${MAX_ROWS} rows: the pattern combines independent lists`);
+    return a.flatMap(x => b.map(y => {
+      const row = Object.assign(Object.create(null), x);
+      for (const c in y) {
+        if (!(c in row)) row[c] = y[c];
+        else if (row[c] !== y[c]) overwritten.add(c);
+      }
+      return row;
+    }));
+  }
+
+  // "**": the node itself and everything below it
+  function descend(node, key, sub, out) {
+    const leafOnly = typeof sub === "string" ||
+      (isObj(sub) && Object.keys(sub).every(k => k === "$key" || k === "$value"));
+    (function walk(n, k) {
+      const arr = Array.isArray(n), obj = isObj(n);
+      if (leafOnly ? !arr && !obj : Array.isArray(sub) ? arr : !arr || addressesArray(sub)) out.push([k, n]);
+      if (arr) for (const e of n) walk(e, k);
+      else if (obj) for (const c of Object.keys(n)) walk(n[c], c);
+    })(node, key);
+    return out;
+  }
+
+  function matches(node, k, sub, key) {
+    if (k === "**") return descend(node, key, sub, []);
+    if (isIndex(k)) return Array.isArray(node)
+      ? node.map((v, i) => [String(i), v]).filter(([i]) => glob(k.slice(1, -1)).test(i)) : [];
+    return isObj(node) ? Object.entries(node).filter(([name]) => glob(k).test(name)) : [];
+  }
+
+  function run(node, p, key) {
+    if (typeof p === "string") return [cell(p, key, node)];
+    if (Array.isArray(p)) return (Array.isArray(node) ? node : [node]).flatMap(n => run(n, p[0], key));
+    if (Array.isArray(node) && !addressesArray(p)) return node.flatMap(n => run(n, p, key));
+
+    let rows = null;
+    for (const [k, sub] of Object.entries(p)) {
+      if (k === "$key") continue;
+      let found;
+      if (k === "$value") found = [cell(sub, key, node)];
+      else {
+        const hits = matches(node, k, sub, key).map(([hk, hv]) => run(hv, sub, hk));
+        found = typeof sub === "string" && sub.includes("*") ? hits.reduce(join, null) : hits.flat();
+      }
+      if (found && found.length) rows = join(rows, found);
+    }
+    if (Object.hasOwn(p, "$key") && (rows || Object.keys(p).length === 1))
+      rows = join([cell(p.$key, key, key)], rows || [Object.create(null)]);
+    return rows || [];
+  }
+
+  const rows = run(data, pattern, "");
+  return { rows, columns: [...new Set([...columns.values()].flatMap(s => [...s]))], overwritten: [...overwritten] };
+}
+
+function toCsv({ rows, columns }, sep, header) {
+  const field = v => {
+    const s = v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+    return /["\r\n]|^\s|\s$/.test(s) || s.includes(sep) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  const lines = rows.map(r => columns.map(c => field(r[c])).join(sep));
+  if (header) lines.unshift(columns.map(field).join(sep));
+  return lines.join("\r\n");
+}
+
+// Keeps integers beyond 2^53 exact (as text) where the browser exposes the source text
+const parseJson = text => JSON.parse(text.replace(/^\uFEFF/, ""), (k, v, ctx) =>
+  typeof v === "number" && Number.isInteger(v) && !Number.isSafeInteger(v) && ctx && ctx.source ? ctx.source : v);
+
+/* ---------- pattern detection ---------- */
+const STAR = Symbol("*");
+
+// Merges all values found at one place of the tree into one summary; arrays are looked through.
+// ref: summary of the complete JSON, decides on wildcards when only a part is summarized.
+function infer(values, ref, inList = false) {
+  const n = { objs: 0, tuples: 0, scalars: 0, arrays: 0, seen: values.length, keys: new Map(), star: null };
+  const byKey = new Map();
+  const add = (v, inArray) => {
+    if (Array.isArray(v)) {
+      n.arrays++;
+      if (inArray && v.length && v.every(e => e === null || typeof e !== "object")) n.tuples++;
+      else for (const e of v) add(e, true);
+    } else if (isObj(v)) {
+      n.objs++;
+      for (const k of Object.keys(v)) byKey.has(k) ? byKey.get(k).push(v[k]) : byKey.set(k, [v[k]]);
+    } else if (v !== null) n.scalars++;
+  };
+  for (const v of values) add(v, false);
+  inList = inList || n.arrays > 0;
+  for (const [k, vs] of byKey) n.keys.set(k, infer(vs, ref && ref.keys.get(k), inList));
+  if (ref ? ref.star : isMap(n, inList)) n.star = infer([...byKey.values()].flat(), ref && ref.star, inList);
+  return n;
+}
+
+// True if the keys are data ("soc", "blue") rather than field names: all children look alike
+function isMap(n, inList) {
+  const kids = [...n.keys.values()];
+  if (kids.length < 2 || kids.some(c => !c.keys.size || c.scalars)) return false;
+  const filled = kids.reduce((s, c) => s + c.seen, 0) / (n.objs * kids.length);
+  if (inList && filled > 0.5) return false;             // list records: recurring keys are field names
+  const freq = new Map();
+  for (const c of kids) for (const k of c.keys.keys()) freq.set(k, (freq.get(k) || 0) + 1);
+  const common = new Set([...freq].filter(([, f]) => f > kids.length / 2).map(([k]) => k));
+  const overlap = kids.map(c => {
+    const shared = [...c.keys.keys()].filter(k => common.has(k)).length;
+    return shared / (c.keys.size + common.size - shared);
+  });
+  return overlap.reduce((a, b) => a + b, 0) / kids.length > 0.5;
+}
+
+function escapeKey(k) {
+  const e = k.replace(/[\\*?]/g, "\\$&");
+  return k === "$key" || k === "$value" || isIndex(k) ? "\\" + e : e;
+}
+
+// part: the highlighted part of data (optional)
+function detect(data, part) {
+  const whole = infer([data]);
+  const root = part === undefined ? whole : infer([part], whole);
+
+  // Every repeating structure with its position in the tree
+  const candidates = [];
+  (function visit(n, steps, repeats) {
+    if (n.tuples && !repeats) candidates.push({ steps, repeats: 1, count: n.tuples, fields: 1, tuple: true });
+    if (n.arrays) repeats++;
+    if (n.star) return visit(n.star, [...steps, STAR], repeats + 1);
+    if (n.keys.size) candidates.push({ steps, repeats, count: n.objs, fields: n.keys.size });
+    for (const [k, c] of n.keys) visit(c, [...steps, k], repeats);
+  })(root, [], 0);
+
+  if (!candidates.length) {
+    if (root.arrays && root.scalars) return { pattern: ["value"], where: "/", count: root.scalars, skipped: [] };
+    throw Error("Detect: no structure found");
+  }
+  const best = candidates.reduce((a, b) =>
+    (b.count - a.count || b.repeats - a.repeats || a.steps.length - b.steps.length || b.fields - a.fields) > 0 ? b : a);
+
+  const cells = [], skipped = [];
+  const cell = (target, k, path, min = 1) => { target[k] = ""; cells.push({ target, k, path, n: min }); };
+
+  // level 0: plain values, 1: also nested objects, 2: also lists (as JSON)
+  function field(target, k, c, path, level, solo) {
+    const e = escapeKey(k);
+    if (c.arrays) {
+      if (level < 2) skipped.push(path.join("/"));
+      else if (solo && !c.objs && !c.tuples) cell(target[e] = [""], 0, path);
+      else cell(target, e, path);
+    } else if (c.keys.size && !c.scalars) {
+      if (level < 1) return void skipped.push(path.join("/"));
+      const sub = Object.create(null);
+      for (const [k2, c2] of c.keys) field(sub, k2, c2, [...path, k2], level, solo && c.keys.size === 1);
+      if (Object.keys(sub).length) target[e] = sub;
+    } else cell(target, e, path);
+  }
+
+  function build(n, i, path, repeats) {
+    if (n.arrays) repeats = true;
+    const out = Object.create(null);
+    if (i === best.steps.length) {
+      if (best.tuple) return [{ "[*]": "col_*" }];
+      for (const [k, c] of n.keys) field(out, k, c, [...path, k], 2, n.keys.size === 1);
+    } else if (best.steps[i] === STAR) {
+      const keyCell = Object.create(null);
+      cell(keyCell, "$key", [...path, "key"], 2);
+      const sub = build(n.star, i + 1, path, true);
+      const merged = Object.assign(keyCell, Array.isArray(sub) ? sub[0] : sub);
+      for (const c of cells) if (c.target === sub) c.target = merged;
+      out["*"] = Array.isArray(sub) ? [merged] : merged;
+    } else {
+      for (const [k, c] of n.keys)
+        if (k === best.steps[i]) out[escapeKey(k)] = build(c, i + 1, [...path, k], repeats);
+        else field(out, k, c, [...path, k], repeats ? 2 : part === undefined ? 0 : 1, false);
+    }
+    return out;
+  }
+  const pattern = build(root, 0, [], false);
+
+  // Column name = key; where that is ambiguous, prefixed with parent keys
+  const name = c => c.path.slice(-c.n).join(".").replace(/\*/g, "_") || "value";
+  for (let again = true; again;) {
+    again = false;
+    const groups = new Map();
+    for (const c of cells) groups.has(name(c)) ? groups.get(name(c)).push(c) : groups.set(name(c), [c]);
+    for (const g of groups.values()) if (g.length > 1)
+      for (const c of g) if (c.n < c.path.length) { c.n++; again = true; }
+  }
+  const used = new Set();
+  for (const c of cells) {
+    let s = name(c);
+    for (let i = 2; used.has(s); i++) s = name(c) + "_" + i;
+    used.add(s);
+    c.target[c.k] = s;
+  }
+  const where = best.steps.map(s => s === STAR ? "*" : s).join("/") || "/";
+  return { pattern, where, count: best.count, skipped };
+}
+
+// Returns the part of the (valid) JSON text that the range start..end touches, undefined if none
+function pick(text, start, end) {
+  const re = /"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\],:]|[^\s{}[\],:"]+/g;
+  let t;
+  const next = () => { const m = re.exec(text); t = m && { s: m[0], hit: m.index < end && re.lastIndex > start }; };
+  function value() {                    // -> { all, some }
+    const open = t, close = { "{": "}", "[": "]" }[t.s];
+    next();
+    if (!close) { const v = parseJson(open.s); return { all: v, some: open.hit ? v : undefined }; }
+    const all = [], some = [];
+    while (t.s !== close) {
+      if (t.s === ",") next();
+      let key = null;
+      if (close === "}") { key = t; next(); next(); }
+      const v = value();
+      if (v.some === undefined && key && key.hit) v.some = v.all;
+      const k = key && JSON.parse(key.s);
+      all.push(key ? [k, v.all] : v.all);
+      if (v.some !== undefined) some.push(key ? [k, v.some] : v.some);
+    }
+    const hit = some.length || (!all.length && (open.hit || t.hit));
+    next();
+    const make = list => close === "}" ? Object.fromEntries(list) : list;
+    return { all: make(all), some: hit ? make(some) : undefined };
+  }
+  next();
+  return value().some;
+}
+
+/* ---------- page ---------- */
+const $ = id => document.getElementById(id);
+let csv = "";
+
+function parseField(id, label) {
+  try { return parseJson($(id).value); } catch (e) { throw Error(`${label}: ${e.message}`); }
+}
+
+function update() {
+  const status = $("status");
+  try {
+    const result = convert(parseField("json", "JSON"), parseField("pattern", "Pattern"));
+    csv = toCsv(result, $("sep").value, $("header").checked);
+    const used = new Set(result.rows.flatMap(r => Object.keys(r)));
+    const empty = result.columns.filter(c => !used.has(c));
+    status.className = "";
+    status.textContent = `${result.rows.length} rows, ${result.columns.length} columns` +
+      (empty.length ? `\nNo match for: ${empty.join(", ")}` : "") +
+      (result.overwritten.length ? `\nSeveral values for one cell, first kept: ${result.overwritten.join(", ")}` : "");
+  } catch (e) {
+    csv = "";
+    status.className = "err";
+    status.textContent = e.message;
+  }
+  $("csv").value = csv;
+  $("copy").disabled = $("save").disabled = !csv;
+}
+
+function autodetect(fromHighlight) {
+  try {
+    const box = $("json"), data = parseField("json", "JSON");
+    let part;
+    if (fromHighlight) {
+      part = box.selectionStart < box.selectionEnd ? pick(box.value, box.selectionStart, box.selectionEnd) : undefined;
+      if (part === undefined) throw Error("Detect: highlight one or more fields, or a whole record, in the JSON first");
+    }
+    const d = detect(data, part);
+    const note = (fromHighlight ? `Detected from highlight: ${d.where}` : `Most common: ${d.where} (${d.count}x)`) +
+      (d.skipped.length ? `\nNot included: ${d.skipped.join(", ")}` : "") + "\n";
+    const text = JSON.stringify(d.pattern, null, 2);
+    $("pattern").focus();
+    $("pattern").select();
+    // insertText keeps Ctrl+Z working and fires "input"
+    if (!document.execCommand("insertText", false, text)) { $("pattern").value = text; update(); }
+    $("status").prepend(note);
+    if (fromHighlight) box.focus({ preventScroll: true });
+  } catch (e) {
+    $("status").className = "err";
+    $("status").textContent = e.message;
+  }
+}
+$("detectAll").onclick = () => autodetect(false);
+$("detectSel").onclick = () => autodetect(true);
+
+for (const id of ["json", "pattern", "sep", "header"]) $(id).addEventListener("input", update);
+$("file").onchange = async e => {
+  if (e.target.files[0]) { $("json").value = await e.target.files[0].text(); update(); }
+  e.target.value = "";
+};
+$("copy").onclick = () => { $("csv").select(); document.execCommand("copy"); };
+$("save").onclick = () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" })); // BOM: Excel reads UTF-8
+  a.download = "export.csv";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+update();
+</script>
+</body>
+</html>
